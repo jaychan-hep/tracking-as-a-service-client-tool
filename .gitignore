@@ -1,0 +1,5 @@
+jobs/
+.asetup.save
+*.log
+*.root
+*.tmp
