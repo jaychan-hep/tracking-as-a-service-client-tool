@@ -7,6 +7,7 @@ SAMPLE_LIST_DIR="${SCRIPT_DIR}/sample_lists"
 DEFAULT_RDO_LIST="${SAMPLE_LIST_DIR}/ttbar.txt"
 SOURCE_RDO_LIST="${DEFAULT_RDO_LIST}"
 EVENTS_PER_FILE="${EVENTS_PER_FILE:-100}"
+EVENT_COUNT_MODE="${EVENT_COUNT_MODE:-auto}"
 PROGRESS_MODE="${PROGRESS_MODE:-auto}"
 HEARTBEAT_INTERVAL="${HEARTBEAT_INTERVAL:-30}"
 TAB_CHAR=$(printf '\t')
@@ -14,6 +15,9 @@ RUN_IDPVM="${RUN_IDPVM:-1}"
 IDPVM_OUTPUT_FILE="${IDPVM_OUTPUT_FILE:-IDPVM.root}"
 IDPVM_WORKDIR_NAME="${IDPVM_WORKDIR_NAME:-idpvm}"
 IDPVM_ATHENA_CORES="${IDPVM_ATHENA_CORES:-}"
+COUNT_RDO_EVENTS_SCRIPT="${SCRIPT_DIR}/count_rdo_events.py"
+EVENT_COUNT_CACHE_FILE="${EVENT_COUNT_CACHE_FILE:-${SCRIPT_DIR}/jobs/rdo_event_counts.tsv}"
+EVENT_COUNT_REFRESH="${EVENT_COUNT_REFRESH:-0}"
 
 usage() {
   echo "Usage: sh run_parallel.sh TRITON_URL [TRITON_PORT] [MAX_EVENTS] [NUM_JOBS] [ATHENA_CORES_PER_JOB] [RDO_LIST_FILE]"
@@ -21,6 +25,8 @@ usage() {
   echo "Optional env: PROGRESS_MODE=auto|heartbeat|bar|eta|none"
   echo "Optional env: HEARTBEAT_INTERVAL=30"
   echo "Optional env: RUN_IDPVM=1|0 IDPVM_OUTPUT_FILE=IDPVM.root IDPVM_WORKDIR_NAME=idpvm IDPVM_ATHENA_CORES=<n>"
+  echo "Optional env: EVENT_COUNT_MODE=auto|metadata|fixed EVENTS_PER_FILE=100"
+  echo "Optional env: EVENT_COUNT_CACHE_FILE=./jobs/rdo_event_counts.tsv EVENT_COUNT_REFRESH=0|1"
 }
 
 if [ -z "${1:-}" ]; then
@@ -90,6 +96,24 @@ case "${RUN_IDPVM}" in
     ;;
 esac
 
+case "${EVENT_COUNT_MODE}" in
+  auto|metadata|fixed)
+    ;;
+  *)
+    echo "EVENT_COUNT_MODE must be one of: auto, metadata, fixed."
+    exit 1
+    ;;
+esac
+
+case "${EVENT_COUNT_REFRESH}" in
+  0|1)
+    ;;
+  *)
+    echo "EVENT_COUNT_REFRESH must be 0 or 1."
+    exit 1
+    ;;
+esac
+
 case "${IDPVM_ATHENA_CORES}" in
   ''|*[!0-9]*)
     echo "IDPVM_ATHENA_CORES must be a positive integer."
@@ -101,6 +125,113 @@ if [ "${MAX_EVENTS}" -le 0 ] || [ "${NUM_JOBS}" -le 0 ] || [ "${ATHENA_CORES_PER
   echo "MAX_EVENTS, NUM_JOBS, ATHENA_CORES_PER_JOB, HEARTBEAT_INTERVAL, and IDPVM_ATHENA_CORES must all be greater than zero."
   exit 1
 fi
+
+resolve_event_count_mode() {
+  probe_file="$1"
+
+  if [ "${EVENT_COUNT_MODE}" = "fixed" ]; then
+    echo fixed
+    return 0
+  fi
+
+  if ! command -v python >/dev/null 2>&1; then
+    if [ "${EVENT_COUNT_MODE}" = "metadata" ]; then
+      echo "python was not found in PATH, so metadata-based event counting is unavailable." >&2
+      exit 1
+    fi
+
+    echo fixed
+    return 0
+  fi
+
+  if python "${COUNT_RDO_EVENTS_SCRIPT}" --total-only "${probe_file}" >/dev/null 2>&1; then
+    echo metadata
+    return 0
+  fi
+
+  if [ "${EVENT_COUNT_MODE}" = "metadata" ]; then
+    echo "Failed to read event metadata from ${probe_file}. Ensure the Athena environment is sourced." >&2
+    exit 1
+  fi
+
+  echo fixed
+}
+
+get_rdo_event_count() {
+  rdo_file_path="$1"
+  count_mode="$2"
+  cached_count=''
+
+  if [ "${count_mode}" = "fixed" ]; then
+    echo "${EVENTS_PER_FILE}"
+    return 0
+  fi
+
+  if [ "${EVENT_COUNT_REFRESH}" != "1" ]; then
+    cached_count=$(get_cached_rdo_event_count "${rdo_file_path}" || true)
+    if [ -n "${cached_count}" ]; then
+      echo "${cached_count}"
+      return 0
+    fi
+  fi
+
+  counted_events=$(python "${COUNT_RDO_EVENTS_SCRIPT}" --total-only "${rdo_file_path}")
+  update_cached_rdo_event_count "${rdo_file_path}" "${counted_events}"
+  echo "${counted_events}"
+}
+
+get_cached_rdo_event_count() {
+  rdo_file_path="$1"
+  rdo_dir_path=$(dirname "${rdo_file_path}")
+
+  if [ ! -f "${EVENT_COUNT_CACHE_FILE}" ]; then
+    return 1
+  fi
+
+  awk -F '\t' -v file="${rdo_file_path}" -v dir="${rdo_dir_path}" '
+    $1 == dir {
+      print $2
+      found = 1
+      exit
+    }
+    $1 == file {
+      print $2
+      found = 1
+      exit
+    }
+    index($1, dir "/") == 1 {
+      print $2
+      found = 1
+      exit
+    }
+    END {
+      if (!found) exit 1
+    }
+  ' "${EVENT_COUNT_CACHE_FILE}"
+}
+
+update_cached_rdo_event_count() {
+  rdo_file_path="$1"
+  counted_events="$2"
+  rdo_dir_path=$(dirname "${rdo_file_path}")
+  cache_dir=$(dirname "${EVENT_COUNT_CACHE_FILE}")
+  temp_cache="${EVENT_COUNT_CACHE_FILE}.tmp.$$"
+
+  mkdir -p "${cache_dir}"
+
+  if [ -f "${EVENT_COUNT_CACHE_FILE}" ]; then
+    awk -F '\t' -v OFS='\t' -v file="${rdo_file_path}" -v dir="${rdo_dir_path}" '
+      $1 != file && $1 != dir && index($1, dir "/") != 1 {
+        print $1, $2
+      }
+    ' "${EVENT_COUNT_CACHE_FILE}" > "${temp_cache}"
+  else
+    > "${temp_cache}"
+  fi
+
+  printf '%s\t%s\n' "${rdo_dir_path}" "${counted_events}" >> "${temp_cache}"
+  mv "${temp_cache}" "${EVENT_COUNT_CACHE_FILE}"
+}
 
 get_heartbeat_events_read() {
   heartbeat_file_path="$1"
@@ -431,48 +562,113 @@ RDO_LIST_LABEL=$(basename "${SOURCE_RDO_LIST}")
 RDO_LIST_LABEL=${RDO_LIST_LABEL%.*}
 RDO_LIST_LABEL=$(printf '%s' "${RDO_LIST_LABEL}" | sed 's/[^A-Za-z0-9._-]/_/g')
 
-AVAILABLE_FILES=$(wc -l < "${SOURCE_RDO_LIST}")
-REQUIRED_FILES=$(( (MAX_EVENTS + EVENTS_PER_FILE - 1) / EVENTS_PER_FILE ))
-
-if [ "${REQUIRED_FILES}" -gt "${AVAILABLE_FILES}" ]; then
-  echo "Requested ${MAX_EVENTS} events, but only ${AVAILABLE_FILES} RDO files are available."
-  exit 1
-fi
-
 RUN_ROOT="${SCRIPT_DIR}/jobs/run_$(date +%Y%m%d_%H%M%S)_${RDO_LIST_LABEL}_evt${MAX_EVENTS}_jobs${NUM_JOBS}"
 CHUNK_DIR="${RUN_ROOT}/chunks"
 SELECTED_RDO_LIST="${RUN_ROOT}/selected_rdo_files.txt"
+SELECTED_RDO_EVENT_MANIFEST="${RUN_ROOT}/selected_rdo_files.tsv"
 JOB_MANIFEST="${RUN_ROOT}/job_manifest.tsv"
 
 mkdir -p "${CHUNK_DIR}"
 
-head -n "${REQUIRED_FILES}" "${SOURCE_RDO_LIST}" > "${SELECTED_RDO_LIST}"
-split -d -n "l/${NUM_JOBS}" --additional-suffix=.txt "${SELECTED_RDO_LIST}" "${CHUNK_DIR}/rdo_chunk_"
+first_rdo_file=$(awk 'NF > 0 && $1 !~ /^#/ { print; exit }' "${SOURCE_RDO_LIST}")
 
-remaining_events="${MAX_EVENTS}"
-actual_jobs=0
-> "${JOB_MANIFEST}"
+if [ -z "${first_rdo_file}" ]; then
+  echo "Source RDO list is empty: ${SOURCE_RDO_LIST}"
+  exit 1
+fi
 
-for chunk_file in "${CHUNK_DIR}"/rdo_chunk_*.txt; do
-  if [ ! -s "${chunk_file}" ]; then
+EVENT_COUNT_MODE_RESOLVED=$(resolve_event_count_mode "${first_rdo_file}")
+
+if [ "${EVENT_COUNT_MODE_RESOLVED}" = "metadata" ]; then
+  echo "Counting one RDO file per folder from metadata before splitting jobs."
+  if [ "${EVENT_COUNT_REFRESH}" = "1" ]; then
+    echo "Refreshing cached folder event counts in ${EVENT_COUNT_CACHE_FILE}."
+  else
+    echo "Reusing cached folder event counts from ${EVENT_COUNT_CACHE_FILE} when available."
+  fi
+else
+  echo "Using fixed EVENTS_PER_FILE=${EVENTS_PER_FILE} to estimate per-file events."
+fi
+
+selected_events_total=0
+selected_file_count=0
+> "${SELECTED_RDO_LIST}"
+> "${SELECTED_RDO_EVENT_MANIFEST}"
+
+while IFS= read -r rdo_file || [ -n "${rdo_file}" ]; do
+  case "${rdo_file}" in
+    ''|'#'*)
+      continue
+      ;;
+  esac
+
+  file_events=$(get_rdo_event_count "${rdo_file}" "${EVENT_COUNT_MODE_RESOLVED}")
+
+  case "${file_events}" in
+    ''|*[!0-9]*)
+      echo "Failed to determine the event count for ${rdo_file}."
+      exit 1
+      ;;
+  esac
+
+  if [ "${file_events}" -le 0 ]; then
+    echo "Skipping RDO file with no readable events: ${rdo_file}"
     continue
   fi
 
-  actual_jobs=$((actual_jobs + 1))
-  job_id=$(printf '%02d' "${actual_jobs}")
-  job_dir="${RUN_ROOT}/job_${job_id}"
-  job_rdo_list="${job_dir}/rdo_files.txt"
-  job_events_capacity=$(( $(wc -l < "${chunk_file}") * EVENTS_PER_FILE ))
+  printf '%s\n' "${rdo_file}" >> "${SELECTED_RDO_LIST}"
+  printf '%s\t%s\n' "${rdo_file}" "${file_events}" >> "${SELECTED_RDO_EVENT_MANIFEST}"
+  selected_events_total=$((selected_events_total + file_events))
+  selected_file_count=$((selected_file_count + 1))
 
-  if [ "${remaining_events}" -lt "${job_events_capacity}" ]; then
+  if [ "${selected_events_total}" -ge "${MAX_EVENTS}" ]; then
+    break
+  fi
+done < "${SOURCE_RDO_LIST}"
+
+if [ "${selected_events_total}" -lt "${MAX_EVENTS}" ]; then
+  echo "Requested ${MAX_EVENTS} events, but only ${selected_events_total} events were found across ${selected_file_count} RDO files."
+  exit 1
+fi
+
+echo "Selected ${selected_file_count} RDO files covering ${selected_events_total} events."
+
+remaining_events="${MAX_EVENTS}"
+remaining_jobs="${NUM_JOBS}"
+actual_jobs=0
+> "${JOB_MANIFEST}"
+selected_record_count=$(wc -l < "${SELECTED_RDO_EVENT_MANIFEST}")
+assigned_record_count=0
+current_chunk_file=''
+current_job_target=0
+current_chunk_events=0
+current_job_id=''
+
+start_new_job_chunk() {
+  actual_jobs=$((actual_jobs + 1))
+  current_job_id=$(printf '%02d' "${actual_jobs}")
+  current_chunk_file="${CHUNK_DIR}/rdo_chunk_${current_job_id}.txt"
+  current_chunk_events=0
+  current_job_target=$(( (remaining_events + remaining_jobs - 1) / remaining_jobs ))
+  > "${current_chunk_file}"
+}
+
+finalize_job_chunk() {
+  if [ -z "${current_chunk_file}" ] || [ ! -s "${current_chunk_file}" ]; then
+    return 0
+  fi
+
+  job_dir="${RUN_ROOT}/job_${current_job_id}"
+  job_rdo_list="${job_dir}/rdo_files.txt"
+  job_max_events="${current_chunk_events}"
+
+  if [ "${remaining_events}" -lt "${job_max_events}" ]; then
     job_max_events="${remaining_events}"
-  else
-    job_max_events="${job_events_capacity}"
   fi
 
   mkdir -p "${job_dir}"
   cp "${SCRIPT_DIR}/run_reco_tf.sh" "${job_dir}/run_reco_tf.sh"
-  cp "${chunk_file}" "${job_rdo_list}"
+  cp "${current_chunk_file}" "${job_rdo_list}"
 
   cat <<EOF > "${job_dir}/launch.sh"
 #!/bin/sh
@@ -480,14 +676,38 @@ set -eu
 cd "${job_dir}"
 export ATHENA_CORE_NUMBER="${ATHENA_CORES_PER_JOB}"
 export MAX_EVENTS="${job_max_events}"
-export AOD_OUTFILE="AOD_${job_id}.root"
+export AOD_OUTFILE="AOD_${current_job_id}.root"
 sh ./run_reco_tf.sh "${TRITON_URL}" "${TRITON_PORT}" > output.log 2>&1
 EOF
 
   chmod +x "${job_dir}/launch.sh"
-  printf '%s\t%s\t%s\t%s\n' "${job_id}" "${job_dir}" "${job_max_events}" "${job_dir}/launch.sh" >> "${JOB_MANIFEST}"
+  printf '%s\t%s\t%s\t%s\n' "${current_job_id}" "${job_dir}" "${job_max_events}" "${job_dir}/launch.sh" >> "${JOB_MANIFEST}"
   remaining_events=$((remaining_events - job_max_events))
-done
+  remaining_jobs=$((remaining_jobs - 1))
+  current_chunk_file=''
+  current_job_target=0
+  current_chunk_events=0
+  current_job_id=''
+}
+
+start_new_job_chunk
+
+while IFS="${TAB_CHAR}" read -r rdo_file rdo_events; do
+  if [ -z "${current_chunk_file}" ]; then
+    start_new_job_chunk
+  fi
+
+  printf '%s\n' "${rdo_file}" >> "${current_chunk_file}"
+  current_chunk_events=$((current_chunk_events + rdo_events))
+  assigned_record_count=$((assigned_record_count + 1))
+  files_left=$((selected_record_count - assigned_record_count))
+
+  if [ "${actual_jobs}" -lt "${NUM_JOBS}" ] && [ "${current_chunk_events}" -ge "${current_job_target}" ] && [ "${files_left}" -ge $((remaining_jobs - 1)) ]; then
+    finalize_job_chunk
+  fi
+done < "${SELECTED_RDO_EVENT_MANIFEST}"
+
+finalize_job_chunk
 
 if [ "${actual_jobs}" -eq 0 ]; then
   echo "No jobs were created."
